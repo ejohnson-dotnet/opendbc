@@ -324,6 +324,8 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
     self.lkas_button_send_remaining = 0
     self.last_lkas_button_frame = 0
+    self.lkas_mismatch_frames = 0
+    self.lkas_resync_attempts = 0
     self.radar_disable_counter = 0
 
     self.gasalpha = 0.0 if (Params().get("HondaGasAlphaParams") is None) else Params().get("HondaGasAlphaParams")
@@ -496,6 +498,48 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
       "55": 1.0 if (Params().get("HondaLatAccelFactor55Params") is None) else Params().get("HondaLatAccelFactor55Params"),
       "60": 1.0 if (Params().get("HondaLatAccelFactor60Params") is None) else Params().get("HondaLatAccelFactor60Params")
     }
+
+  def update_stock_lkas_resync(self, CC, CC_SP, CS):
+    """CAN FD with stock ACC: turn the camera's stock LKAS back on when MADS is enabled without it.
+
+    The stock radar only draws the dash lane lines while stock LKAS is on. The LKAS button toggles both MADS and
+    stock LKAS, but a press made before selfdrived has initialized only reaches the camera, which leaves the two
+    inverted for the rest of the drive. Panda only allows these button messages while ACC is engaged."""
+    if self.CP.openpilotLongitudinalControl or not (self.CP.flags & HondaFlags.BOSCH_CANFD):
+      return []
+
+    if not CC.enabled:
+      self.lkas_mismatch_frames = 0
+      self.lkas_resync_attempts = 0
+      self.lkas_button_send_remaining = 0
+      return []
+
+    # require a steady mismatch, a driver's button press doesn't reach MADS and the camera's HUD at the same time
+    mismatch = CC_SP.mads.available and CC_SP.mads.enabled and not CS.lkas_hud["LKAS_READY"]
+    self.lkas_mismatch_frames = self.lkas_mismatch_frames + 1 if mismatch else 0
+
+    if self.frame % 4 != 0 or CC.cruiseControl.cancel or CC.cruiseControl.resume:
+      return []
+
+    # limit the attempts per engagement in case the camera can't turn LKAS on
+    if self.lkas_mismatch_frames >= 100 and self.lkas_button_send_remaining == 0 and self.lkas_resync_attempts < 3 and \
+       CS.cruise_setting == 0 and (self.lkas_resync_attempts == 0 or self.frame >= self.last_lkas_button_frame + 500):
+      self.lkas_button_send_remaining = 3
+      self.lkas_resync_attempts += 1
+
+    if self.lkas_resync_attempts == 0:
+      return []
+
+    # Panda blocks the stock buttons for ~0.4 s after each of ours, so once started, keep relaying the driver's
+    # buttons until ACC disengages. Otherwise the camera would miss SCM_BUTTONS after the press.
+    cruise_setting = CS.cruise_setting
+    if self.lkas_button_send_remaining > 0:
+      self.last_lkas_button_frame = self.frame
+      self.lkas_button_send_remaining -= 1
+      cruise_setting = CruiseSettings.LKAS
+
+    return [hondacan.spam_buttons_command(self.packer, self.CAN, CS.cruise_buttons, cruise_setting,
+                                          CS.scm_ambient_light, self.CP, bus=self.CAN.camera)]
 
   def update(self, CC, CC_SP, CS, now_nanos):
     MadsCarController.update_mads(self, self.CP, CC, CC_SP)
@@ -1408,6 +1452,9 @@ class CarController(CarControllerBase, MadsCarController, GasInterceptorCarContr
 
       can_sends.append(hondacan.spam_buttons_command(self.packer, self.CAN, CS.cruise_buttons, cruise_setting,
                                                      CS.scm_ambient_light, self.CP, bus=self.CAN.camera))
+
+    # CAN FD with stock ACC: the LKAS button toggles both MADS and the camera's stock LKAS
+    can_sends.extend(self.update_stock_lkas_resync(CC, CC_SP, CS))
 
     # Intelligent Cruise Button Management
     can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CC_SP, CS, self.packer, self.frame,
